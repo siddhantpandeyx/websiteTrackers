@@ -1,0 +1,14 @@
+.env
+key.env
+email_service/credentials.json
+email_service/token.json
+email_service/.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+.cursor/debug-*.log
+
+# Local export output (from export_screenshots.py default folder)
+exported_screenshots/
