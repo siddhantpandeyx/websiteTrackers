@@ -1,5 +1,6 @@
 .env
 key.env
+proxies.txt
 email_service/credentials.json
 email_service/token.json
 email_service/.env

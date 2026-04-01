@@ -10,7 +10,6 @@ Optional env:
   - DMCA_REPLY_TO (e.g. dmca@contentarmour.com)
   - DMCA_SLEEP_MIN / DMCA_SLEEP_MAX (seconds between sends, default 45–60)
   - DMCA_TEST_TO: override recipient when using --test (default: siddhant@venustech.ai)
-  - DMCA_RESEND_AFTER_HOURS: re-eligible In Progress rows after this many hours (default 36)
 
 CLI:
   - --test: only clients "Breckie Hill" and "Melissa Mustafaa"; send to DMCA_TEST_TO only;
@@ -18,9 +17,9 @@ CLI:
 
 On Gmail send failure, skips the group (no Mongo update; status stays Detected), waits 10s, continues.
 
-scraper_table.status: Detected + no dmca_sent_at → eligible. In Progress → eligible again only if
-dmca_sent_at is strictly older than DMCA_RESEND_AFTER_HOURS. Removed / Updated are skipped (unless
---force-resend). See scraper.STATUS_*.
+scraper_table: rows with no dmca_sent_at are eligible (unless Removed/Updated). Rows that already
+have dmca_sent_at are not sent again in normal runs. Removed / Updated are skipped unless
+--force-resend. See scraper.STATUS_*.
 """
 from __future__ import annotations
 
@@ -32,7 +31,7 @@ import random
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, DefaultDict, Dict, List, Tuple
@@ -78,8 +77,6 @@ DMCA_TEST_TO = os.environ.get("DMCA_TEST_TO", DEFAULT_TEST_RECIPIENT).strip() or
 SLEEP_MIN = float(os.environ.get("DMCA_SLEEP_MIN", "45"))
 SLEEP_MAX = float(os.environ.get("DMCA_SLEEP_MAX", "60"))
 
-DMCA_RESEND_AFTER_HOURS = float(os.environ.get("DMCA_RESEND_AFTER_HOURS", "36"))
-
 # --test only: these two clients, 30–40s between sends
 TEST_CLIENT_ALLOWLIST = frozenset({"Breckie Hill", "Melissa Mustafaa"})
 TEST_SLEEP_MIN = 30.0
@@ -124,52 +121,16 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def parse_dmca_sent_at(raw: Any) -> datetime | None:
-    """Parse dmca_sent_at (ISO string or datetime) to aware UTC; None if missing or unparseable."""
-    if raw is None or raw == "":
-        return None
-    if isinstance(raw, datetime):
-        dt = raw
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            if s.endswith("Z"):
-                s = s[:-1] + "+00:00"
-            dt = datetime.fromisoformat(s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
-        except ValueError:
-            return None
-    return None
-
-
-def doc_needs_dmca_send(doc: Dict[str, Any], now_utc: datetime) -> bool:
+def doc_needs_dmca_send(doc: Dict[str, Any]) -> bool:
     """
     Whether this row should be included in a normal (non-force-resend) DMCA batch.
-    Removed/Updated: never. No dmca_sent_at: yes. In Progress: yes only if last send
-    was strictly more than DMCA_RESEND_AFTER_HOURS ago (or timestamp unparseable).
-    Detected (or other) with dmca_sent_at set: no.
+    Removed/Updated: never. No dmca_sent_at: yes. If dmca_sent_at is set: no (no automatic resend).
     """
     status = doc.get("status")
     if status in (STATUS_REMOVED, STATUS_UPDATED):
         return False
-
-    sent_raw = doc.get("dmca_sent_at")
-    if not sent_raw:
+    if not doc.get("dmca_sent_at"):
         return True
-
-    if status == STATUS_IN_PROGRESS:
-        sent = parse_dmca_sent_at(sent_raw)
-        if sent is None:
-            return True
-        return (now_utc - sent) > timedelta(hours=DMCA_RESEND_AFTER_HOURS)
-
     return False
 
 
@@ -210,8 +171,7 @@ def fetch_and_group(
         if force_resend:
             pending = docs
         else:
-            now_utc = datetime.now(timezone.utc)
-            pending = [d for d in docs if doc_needs_dmca_send(d, now_utc)]
+            pending = [d for d in docs if doc_needs_dmca_send(d)]
         if pending:
             out.append((cname, email, pending))
     return out
@@ -387,7 +347,7 @@ def main() -> None:
     parser.add_argument(
         "--force-resend",
         action="store_true",
-        help="Include every row in each group (ignores 36h / status gating on dmca_sent_at)",
+        help="Include every row in each group (ignores dmca_sent_at and Removed/Updated gating)",
     )
     parser.add_argument(
         "--test",

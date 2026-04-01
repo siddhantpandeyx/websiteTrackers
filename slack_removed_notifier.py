@@ -19,6 +19,7 @@ import argparse
 import io
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,11 +28,8 @@ from dotenv import load_dotenv
 from gridfs import GridFSBucket
 from pymongo import MongoClient
 
-from tanflix_scraper import (
-    STATUS_REMOVED,
-    STATUS_UPDATED,
-    fetch_client_slack_routing,
-)
+from airtable_clients import fetch_client_slack_routing
+from tanflix_scraper import STATUS_REMOVED, STATUS_UPDATED
 
 load_dotenv()
 
@@ -41,6 +39,8 @@ MONGO_COLLECTION = "scraper_table"
 GRIDFS_BUCKET_NAME = "screenshots"
 
 SLACK_API_BASE = "https://slack.com/api"
+DEBUG_LOG_PATH = "/Users/siddhantpandey/Documents/Venus Code/WebsiteTrackers/.cursor/debug-58da48.log"
+DEBUG_SESSION_ID = "58da48"
 
 # Airtable `customer` must match exactly (case-sensitive). Value -> env var name for the bot token.
 CUSTOMER_TO_ENV = {
@@ -64,6 +64,34 @@ SCREENSHOT_UNSET_FIELDS = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# #region agent log
+def debug_log(
+    run_id: str,
+    hypothesis_id: str,
+    location: str,
+    message: str,
+    data: Dict[str, Any],
+) -> None:
+    try:
+        payload = {
+            "sessionId": DEBUG_SESSION_ID,
+            "runId": run_id,
+            "hypothesisId": hypothesis_id,
+            "id": f"log_{int(time.time() * 1000)}_{os.getpid()}",
+            "location": location,
+            "message": message,
+            "data": data,
+            "timestamp": int(time.time() * 1000),
+        }
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    except Exception:
+        pass
+
+
+# #endregion
 
 
 def env_name_for_customer(customer: Optional[str]) -> Tuple[Optional[str], str]:
@@ -145,7 +173,7 @@ def slack_post_json(token: str, method: str, payload: Dict[str, Any]) -> Dict[st
 
 
 def slack_get_upload_url_external(
-    token: str, filename: str, length: int
+    token: str, filename: str, length: int, run_id: str, client_name: str, channel_id: str
 ) -> Tuple[str, str]:
     url = f"{SLACK_API_BASE}/files.getUploadURLExternal"
     r = requests.post(
@@ -162,6 +190,22 @@ def slack_get_upload_url_external(
     file_id = body.get("file_id")
     if not upload_url or not file_id:
         raise RuntimeError("files.getUploadURLExternal missing upload_url or file_id")
+    # #region agent log
+    debug_log(
+        run_id,
+        "H2",
+        "slack_removed_notifier.py:slack_get_upload_url_external",
+        "slack returned upload url",
+        {
+            "client_name": client_name,
+            "channel_id": channel_id,
+            "filename": filename,
+            "length": length,
+            "file_id": str(file_id),
+            "ok": bool(body.get("ok")),
+        },
+    )
+    # #endregion
     return upload_url, file_id
 
 
@@ -181,16 +225,73 @@ def slack_complete_upload_external(
     title: str,
     channel_id: str,
     initial_comment: str,
-) -> None:
-    slack_post_json(
-        token,
-        "files.completeUploadExternal",
-        {
-            "files": [{"id": file_id, "title": title}],
+    run_id: str,
+    client_name: str,
+) -> Dict[str, Any]:
+    """
+    Complete external upload and share into a channel.
+    Uses form-encoded body because Slack expects `files` as a JSON string.
+    """
+    url = f"{SLACK_API_BASE}/files.completeUploadExternal"
+    r = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+        data={
+            "files": json.dumps([{"id": file_id, "title": title}]),
             "channel_id": channel_id,
             "initial_comment": initial_comment,
         },
+        timeout=60,
     )
+    r.raise_for_status()
+    body = r.json()
+    if not body.get("ok"):
+        raise RuntimeError(body.get("error", r.text))
+
+    # Guard against false positives where upload completes but is not shared
+    # into the requested channel.
+    files = body.get("files") or []
+    if files:
+        shares = (files[0] or {}).get("shares") or {}
+        shared_ids = set()
+        for scope in ("public", "private"):
+            channels = (shares.get(scope) or {}).keys()
+            for ch in channels:
+                shared_ids.add(str(ch))
+        if shared_ids and str(channel_id) not in shared_ids:
+            raise RuntimeError(
+                f"upload completed but not shared to expected channel {channel_id}"
+            )
+        # #region agent log
+        debug_log(
+            run_id,
+            "H1",
+            "slack_removed_notifier.py:slack_complete_upload_external",
+            "upload completion response",
+            {
+                "client_name": client_name,
+                "channel_id": channel_id,
+                "file_id": str(file_id),
+                "has_files": bool(files),
+                "shared_ids": sorted(shared_ids),
+            },
+        )
+        # #endregion
+    else:
+        # #region agent log
+        debug_log(
+            run_id,
+            "H1",
+            "slack_removed_notifier.py:slack_complete_upload_external",
+            "upload completion had no files payload",
+            {
+                "client_name": client_name,
+                "channel_id": channel_id,
+                "file_id": str(file_id),
+            },
+        )
+        # #endregion
+    return body
 
 
 def slack_chat_post_message(token: str, channel_id: str, text: str) -> None:
@@ -207,13 +308,32 @@ def send_slack_for_removed_row(
     client_name: str,
     infringing_link: str,
     png: Optional[Tuple[bytes, str]],
+    run_id: str,
 ) -> None:
     text = build_message_text(client_name, infringing_link)
+    # #region agent log
+    debug_log(
+        run_id,
+        "H3",
+        "slack_removed_notifier.py:send_slack_for_removed_row",
+        "prepared slack payload",
+        {
+            "client_name": client_name,
+            "channel_id": channel_id,
+            "link": infringing_link,
+            "png_present": bool(png),
+        },
+    )
+    # #endregion
     if png:
         png_bytes, filename = png
-        upload_url, file_id = slack_get_upload_url_external(token, filename, len(png_bytes))
+        upload_url, file_id = slack_get_upload_url_external(
+            token, filename, len(png_bytes), run_id, client_name, channel_id
+        )
         slack_upload_bytes_to_url(upload_url, png_bytes, filename)
-        slack_complete_upload_external(token, file_id, filename, channel_id, text)
+        slack_complete_upload_external(
+            token, file_id, filename, channel_id, text, run_id, client_name
+        )
     else:
         slack_chat_post_message(token, channel_id, text)
 
@@ -295,7 +415,17 @@ def main() -> None:
         raise SystemExit(f"Failed to load Airtable Slack routing: {exc}") from exc
 
     docs = fetch_removed_docs(collection, args.client, args.limit)
+    run_id = f"run-{int(time.time())}"
     print(f"Removed rows to notify: {len(docs)}")
+    # #region agent log
+    debug_log(
+        run_id,
+        "H4",
+        "slack_removed_notifier.py:main",
+        "starting notifier run",
+        {"removed_docs": len(docs), "client_filter": args.client or "", "limit": args.limit},
+    )
+    # #endregion
 
     ok_count = 0
     skip_count = 0
@@ -335,10 +465,19 @@ def main() -> None:
             continue
 
         try:
-            send_slack_for_removed_row(token, ch, cname, link, png)
+            send_slack_for_removed_row(token, ch, cname, link, png, run_id)
             apply_success_update(collection, db, doc, dry_run=False)
             ok_count += 1
             print(f"  -> Updated + screenshot cleanup (if any)")
+            # #region agent log
+            debug_log(
+                run_id,
+                "H5",
+                "slack_removed_notifier.py:main",
+                "row marked updated after slack send",
+                {"client_name": cname, "channel_id": ch, "link": link},
+            )
+            # #endregion
         except Exception as exc:
             err_count += 1
             print(f"  -> ERROR: {exc}")

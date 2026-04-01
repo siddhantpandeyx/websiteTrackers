@@ -4,12 +4,15 @@ Check infringing_link URLs for HTTP 404 (after redirects) and set status to Remo
 Uses GET with stream=True and only the final status code (no HTML parsing).
 Does not mark Removed on non-404 codes (403/5xx/timeout) — those need separate handling.
 
+Optional: proxies.txt (same format as site scrapers) — random proxy per URL check.
+
 Requires: MONGO_URI in .env, same scraper_table as tanflix_scraper.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import random
 import threading
 import time
 from collections import Counter
@@ -21,6 +24,7 @@ import requests
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
+from proxy_utils import load_requests_proxy_list
 from tanflix_scraper import BROWSER_HEADERS, STATUS_IN_PROGRESS, STATUS_REMOVED
 
 load_dotenv()
@@ -80,13 +84,15 @@ def check_url_final_status(
 
 
 def _check_one_doc(
-    args: Tuple[int, int, Dict[str, Any], float, Callable[[], None]],
+    args: Tuple[
+        int, int, Dict[str, Any], float, Callable[[], None], Optional[List[Dict[str, str]]]
+    ],
 ) -> Tuple[int, int, str, Any, str, Optional[int], Optional[str]]:
     """
     Worker: own Session per thread. Returns
     (index, total, client_name, _id, url, code, err). Empty url -> err empty.
     """
-    i, total, doc, timeout, acquire_slot = args
+    i, total, doc, timeout, acquire_slot, proxy_list = args
     cid = doc.get("_id")
     cname = doc.get("client_name", "?")
     url = (doc.get("infringing_link") or "").strip()
@@ -94,6 +100,8 @@ def _check_one_doc(
         return i, total, cname, cid, url, None, "empty"
     session = requests.Session()
     session.headers.update(BROWSER_HEADERS)
+    if proxy_list:
+        session.proxies.update(random.choice(proxy_list))
     acquire_slot()
     code, err = check_url_final_status(session, url, timeout)
     return i, total, cname, cid, url, code, err
@@ -160,6 +168,13 @@ def main() -> None:
             next_allowed[0] = time.monotonic() + current_interval[0]
 
     collection = get_collection()
+
+    proxy_list = load_requests_proxy_list()
+    if proxy_list:
+        print(f"Loaded {len(proxy_list)} proxy(ies) from proxies.txt (random per URL check)")
+    else:
+        print("[!] No proxies.txt (or empty) — using direct connection for HTTP checks")
+
     docs = fetch_in_progress_with_links(collection, args.client, args.limit)
     print(
         f"Rows to check (status In Progress): {len(docs)} "
@@ -225,8 +240,6 @@ def main() -> None:
                 unchanged += 1
 
     if workers == 1:
-        session = requests.Session()
-        session.headers.update(BROWSER_HEADERS)
         for i, doc in enumerate(docs):
             url = (doc.get("infringing_link") or "").strip()
             cid = doc.get("_id")
@@ -234,12 +247,16 @@ def main() -> None:
             if not url:
                 handle_result(i, cname, cid, url, None, "empty")
             else:
+                session = requests.Session()
+                session.headers.update(BROWSER_HEADERS)
+                if proxy_list:
+                    session.proxies.update(random.choice(proxy_list))
                 acquire_slot()
                 code, err = check_url_final_status(session, url, args.timeout)
                 handle_result(i, cname, cid, url, code, err)
     else:
         work_items = [
-            (i, total, doc, args.timeout, acquire_slot)
+            (i, total, doc, args.timeout, acquire_slot, proxy_list)
             for i, doc in enumerate(docs)
         ]
         with ThreadPoolExecutor(max_workers=workers) as executor:
