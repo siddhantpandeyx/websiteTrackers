@@ -8,11 +8,15 @@ The public page often returns HTTP 200 even when a video is gone; removal is det
 
 Requires: MONGO_URI in .env, same scraper_table as other scrapers.
 Only processes documents whose infringing_link contains eporner.com.
+
+Optional: proxies.txt (same format as site scrapers) — random proxy per API check so
+Eporner resolves when direct DNS is blocked.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
 import threading
 import time
@@ -25,6 +29,7 @@ import requests
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
+from proxy_utils import load_requests_proxy_list
 from tanflix_scraper import BROWSER_HEADERS, STATUS_IN_PROGRESS, STATUS_REMOVED
 
 load_dotenv()
@@ -125,9 +130,11 @@ def check_eporner_removed_via_api(
 
 
 def _check_one_doc(
-    args: Tuple[int, int, Dict[str, Any], float, Callable[[], None]],
+    args: Tuple[
+        int, int, Dict[str, Any], float, Callable[[], None], Optional[List[Dict[str, str]]]
+    ],
 ) -> Tuple[int, int, str, Any, str, str, Optional[bool], Optional[int], Optional[str]]:
-    i, total, doc, timeout, acquire_slot = args
+    i, total, doc, timeout, acquire_slot, proxy_list = args
     cid = doc.get("_id")
     cname = doc.get("client_name", "?")
     url = (doc.get("infringing_link") or "").strip()
@@ -138,6 +145,8 @@ def _check_one_doc(
         return i, total, cname, cid, url, "bad_id", None, None, None
     session = requests.Session()
     session.headers.update(BROWSER_HEADERS)
+    if proxy_list:
+        session.proxies.update(random.choice(proxy_list))
     acquire_slot()
     removed, code, err = check_eporner_removed_via_api(session, vid, timeout)
     return i, total, cname, cid, url, vid, removed, code, err
@@ -179,6 +188,13 @@ def main() -> None:
             next_allowed[0] = time.monotonic() + current_interval[0]
 
     collection = get_collection()
+
+    proxy_list = load_requests_proxy_list()
+    if proxy_list:
+        print(f"Loaded {len(proxy_list)} proxy(ies) from proxies.txt (random per API check)")
+    else:
+        print("[!] No proxies.txt (or empty) — direct connection (Eporner may fail DNS without VPN)")
+
     docs = fetch_eporner_in_progress(collection, args.client, args.limit)
     print(
         f"Eporner rows to check (status In Progress, link contains eporner.com): {len(docs)} "
@@ -252,8 +268,6 @@ def main() -> None:
                 unchanged += 1
 
     if workers == 1:
-        session = requests.Session()
-        session.headers.update(BROWSER_HEADERS)
         for i, doc in enumerate(docs):
             url = (doc.get("infringing_link") or "").strip()
             cid = doc.get("_id")
@@ -265,12 +279,17 @@ def main() -> None:
             if not vid:
                 handle_result(i, cname, cid, url, "bad_id", None, None, None)
                 continue
+            session = requests.Session()
+            session.headers.update(BROWSER_HEADERS)
+            if proxy_list:
+                session.proxies.update(random.choice(proxy_list))
             acquire_slot()
             rem, code, err = check_eporner_removed_via_api(session, vid, args.timeout)
             handle_result(i, cname, cid, url, vid, rem, code, err)
     else:
         work_items = [
-            (i, total, doc, args.timeout, acquire_slot) for i, doc in enumerate(docs)
+            (i, total, doc, args.timeout, acquire_slot, proxy_list)
+            for i, doc in enumerate(docs)
         ]
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {executor.submit(_check_one_doc, item): item[0] for item in work_items}

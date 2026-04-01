@@ -4,7 +4,9 @@ Eporner scraper using the official JSON API (/api/v2/video/search/).
 Same Airtable + MongoDB pipeline as tanflix_scraper.py but:
   - Calls the public JSON API (no HTML parsing).
   - Page 1 only (up to 100 results per query).
-  - Matches search term against video title and keywords.
+  - Matches search term against video title only (not API "keywords", which are SEO tags and
+    often mention names that do not appear in the visible title/description).
+  - Optional proxies from proxies.txt (random per search term); HTTPS uses the HTTP proxy URL.
 
 Contact email stored on new MongoDB rows is EPORNER_SITE_EMAIL below (set per scraper).
 
@@ -12,17 +14,14 @@ Requires: AIRTABLE_API_KEY and MONGO_URI in .env.
 """
 import csv
 import json
+import random
 import time
 
 import requests
 
-from tanflix_scraper import (
-    BROWSER_HEADERS,
-    fetch_airtable_records,
-    get_active_clients,
-    get_mongo_collection,
-    upsert_links,
-)
+from airtable_clients import fetch_airtable_records, get_active_clients
+from proxy_utils import load_requests_proxy_list
+from tanflix_scraper import BROWSER_HEADERS, get_mongo_collection, upsert_links
 
 # DMCA / notice email for rows created by this scraper (distinct from other site scrapers).
 EPORNER_SITE_EMAIL = "notice@dmcanow.io"
@@ -58,20 +57,25 @@ def fetch_eporner_search(session, query, retries=3):
 
 
 def filter_eporner_results(videos, search_term):
-    """Return videos whose title or keywords contain the search term (case-insensitive)."""
+    """Return videos whose visible headline (API `title`) contains the search term.
+
+    We intentionally ignore API `keywords`: those strings are often stuffed with unrelated
+    search terms and do not match what users see on the video card / page title.
+    """
     term_lower = search_term.lower()
     matched = []
     for v in videos:
         title = (v.get("title") or "").lower()
-        keywords = (v.get("keywords") or "").lower()
-        if term_lower in title or term_lower in keywords:
+        if term_lower in title:
             matched.append(v)
     return matched
 
 
-def scrape_term(query):
+def scrape_term(query, proxy_list=None):
     """Search eporner for a single term (page 1), return matched video dicts."""
     session = requests.Session()
+    if proxy_list:
+        session.proxies.update(random.choice(proxy_list))
     print(f'  [api] Fetching eporner results for "{query}"')
     try:
         data = fetch_eporner_search(session, query)
@@ -105,6 +109,12 @@ def run():
     print("\n[3/4] Connecting to MongoDB...")
     collection = get_mongo_collection()
 
+    proxy_list = load_requests_proxy_list()
+    if proxy_list:
+        print(f"      Loaded {len(proxy_list)} proxy(ies) from proxies.txt")
+    else:
+        print("      [!] No proxies.txt (or empty) — using direct connection for Eporner")
+
     csv_rows = []
     total_inserted = 0
 
@@ -120,7 +130,7 @@ def run():
 
         for term in terms:
             print(f'\n  ▸ Searching: "{term}"')
-            matched = scrape_term(term)
+            matched = scrape_term(term, proxy_list=proxy_list)
             urls = [v["url"] for v in matched]
             print(f'  ▸ {len(urls)} matched URL(s) for "{term}"')
 
