@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@slack/web-api": "^7.15.0",
+    "dotenv": "^17.3.1",
+    "mongodb": "^7.1.1"
+  }
+}

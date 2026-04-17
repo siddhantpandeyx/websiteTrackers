@@ -29,7 +29,7 @@ from gridfs import GridFSBucket
 from pymongo import MongoClient
 
 from airtable_clients import fetch_client_slack_routing
-from tanflix_scraper import STATUS_REMOVED, STATUS_UPDATED
+from scrapers.tnaflix_scraper import STATUS_REMOVED, STATUS_UPDATED
 
 load_dotenv()
 

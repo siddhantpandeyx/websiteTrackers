@@ -19,6 +19,7 @@ const OUTPUT_PATH = path.join(EMAIL_DIR, "eporner_unread_reply_links.json");
 
 const GMAIL_SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/gmail.send",
 ];
 const GMAIL_LABEL = "Eporner-replies";
@@ -30,6 +31,8 @@ const MONGO_URI = process.env.MONGO_URI || "mongodb://localhost:27017";
 const MONGO_DB = "websiteTrackers";
 const MONGO_COLLECTION = "scraper_table";
 const MONGO_LINK_FIELD = "infringing_link";
+const STATUS_REMOVED = "Removed";
+const REMOVAL_DETECTED_FIELD = "removal_detected_at";
 
 function parseArgs() {
   const argv = process.argv.slice(2);
@@ -152,14 +155,14 @@ async function getOAuthClient() {
   return { oAuth2Client, cfg };
 }
 
-async function tokenHasReadonlyScope() {
+async function tokenHasModifyScope() {
   const token = await readJson(TOKEN_PATH);
   const scopes = Array.isArray(token.scopes)
     ? token.scopes
     : typeof token.scope === "string"
       ? token.scope.split(" ")
       : [];
-  return scopes.includes("https://www.googleapis.com/auth/gmail.readonly");
+  return scopes.includes("https://www.googleapis.com/auth/gmail.modify");
 }
 
 async function runAuthBootstrap() {
@@ -220,6 +223,17 @@ async function fetchUnreadMessageIds(gmail, maxMessages) {
   }
 }
 
+async function markMessageRead(gmail, messageId) {
+  if (!messageId) return;
+  await gmail.users.messages.modify({
+    userId: "me",
+    id: messageId,
+    requestBody: {
+      removeLabelIds: ["UNREAD"],
+    },
+  });
+}
+
 async function findMongoMatches(collection, links) {
   if (!links.length) return [];
   const matches = await collection
@@ -238,10 +252,10 @@ async function main() {
     return;
   }
 
-  const hasReadonlyInToken = await tokenHasReadonlyScope();
-  if (!hasReadonlyInToken) {
+  const hasModifyInToken = await tokenHasModifyScope();
+  if (!hasModifyInToken) {
     throw new Error(
-      "Current token does not have Gmail read scope. Run `node fetch_eporner_replies.js --auth-only` once to grant gmail.readonly."
+      "Current token does not have Gmail modify scope. Run `node fetch_eporner_replies.js --auth-only` once to grant gmail.modify."
     );
   }
 
@@ -260,6 +274,8 @@ async function main() {
     let matchedPhraseMessages = 0;
     let totalExtractedLinks = 0;
     let totalMongoMatches = 0;
+    let totalMongoUpdated = 0;
+    let totalEmailsMarkedRead = 0;
 
     for (const id of unreadMessageIds) {
       const message = await gmailApi.users.messages.get({
@@ -282,6 +298,26 @@ async function main() {
       const matchedSet = new Set(mongoMatches.map((m) => m.link));
       const nonMatches = extractedLinks.filter((link) => !matchedSet.has(link));
 
+      let mongoUpdatedCount = 0;
+      let emailMarkedRead = false;
+      if (mongoMatches.length > 0) {
+        const removalDetectedAt = new Date().toISOString();
+        const updateResult = await collection.updateMany(
+          { [MONGO_LINK_FIELD]: { $in: Array.from(matchedSet) } },
+          {
+            $set: {
+              status: STATUS_REMOVED,
+              [REMOVAL_DETECTED_FIELD]: removalDetectedAt,
+            },
+          }
+        );
+        mongoUpdatedCount = updateResult?.modifiedCount ?? 0;
+        totalMongoUpdated += mongoUpdatedCount;
+        await markMessageRead(gmailApi, message.data.id || "");
+        totalEmailsMarkedRead += 1;
+        emailMarkedRead = true;
+      }
+
       results.push({
         messageId: message.data.id || "",
         threadId: message.data.threadId || "",
@@ -291,6 +327,8 @@ async function main() {
         extractedLinks,
         matchesInMongo: mongoMatches,
         nonMatches,
+        mongoUpdatedCount,
+        emailMarkedRead,
       });
     }
 
@@ -310,6 +348,8 @@ async function main() {
         linksExtracted: totalExtractedLinks,
         linksMatchedInMongo: totalMongoMatches,
         linksNotMatchedInMongo: totalExtractedLinks - totalMongoMatches,
+        linksMarkedRemoved: totalMongoUpdated,
+        emailsMarkedRead: totalEmailsMarkedRead,
       },
       messages: results,
     };
@@ -322,6 +362,8 @@ async function main() {
     console.log(`Links extracted: ${report.totals.linksExtracted}`);
     console.log(`Links matched in Mongo: ${report.totals.linksMatchedInMongo}`);
     console.log(`Links not matched in Mongo: ${report.totals.linksNotMatchedInMongo}`);
+    console.log(`Links marked Removed: ${report.totals.linksMarkedRemoved}`);
+    console.log(`Emails marked read: ${report.totals.emailsMarkedRead}`);
     console.log(`JSON output: ${OUTPUT_PATH}`);
   } finally {
     await mongoClient.close();

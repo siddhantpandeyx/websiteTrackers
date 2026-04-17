@@ -50,7 +50,7 @@ ScraperFilters = Tuple[ScraperFilterRule, ...]
 SCRAPER_CLIENT_FILTERS: ScraperFilters = (
     ("overall_status", "active"),
     #("Plan", "VIP"),
-    ("customer", ("Takedowns","MOXY","UNLEASH")),
+    ("customer", ("Takedowns","MOXY","UNLEASH","Fanfix")),
 )
 
 

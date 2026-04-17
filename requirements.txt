@@ -4,6 +4,7 @@ lxml
 python-dotenv
 pymongo
 playwright
+playwright-stealth
 google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2
